@@ -1,5 +1,11 @@
 # HardwareMonitor
 
+
+
+https://github.com/user-attachments/assets/d241fce3-3fca-439f-be2f-51c259b6b5be
+
+
+
 A low-CPU hardware monitor for the macOS 26 menu bar on Apple Silicon. One status item with five columns, each a glyph and two stacked values:
 
 | Column | Top | Bottom |
