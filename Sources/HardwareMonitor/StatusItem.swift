@@ -71,12 +71,16 @@ final class StatusItem: NSObject {
 
     /// The stored names of the hidden items (at least one item is always shown).
     static let hiddenKey = "hiddenMetrics"
+    /// Whether the panel's cores strip opens expanded (the strip's disclosure and the "Show CPU Cores" menu row).
+    static let coresKey = "showsCores"
 
     private(set) var items: [Column.Glyph: NSStatusItem] = [:]
     private let sampler: Sampler
     /// The value of the image on each item's button (R-16).
     private(set) var glances: [Column.Glyph: Glance] = [:]
     private(set) var shown: Set<Column.Glyph>
+    /// The stored cores-strip choice; a short screen can still show it collapsed for one open (R-17).
+    private(set) var coresExpanded: Bool
     /// The item the panel is placed under and highlights while open.
     private(set) var anchored = Column.Glyph.cpu
     private(set) var paused = false
@@ -101,6 +105,7 @@ final class StatusItem: NSObject {
     init(sampler: Sampler) {
         self.sampler = sampler
         shown = Metrics.shown(hidden: Env.defaults.stringArray(forKey: Self.hiddenKey) ?? [])
+        coresExpanded = Env.defaults.bool(forKey: Self.coresKey)
         super.init()
         for g in Column.Glyph.allCases.reversed() { // each new item goes left of the others: CPU ends up leftmost
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -128,6 +133,7 @@ final class StatusItem: NSObject {
         panelTracker.entered = { [weak self] in self?.cancelClose() }
         panelTracker.exited = { [weak self] in self?.armClose() }
         panelTracker.track(panelView.box)
+        panelView.onToggleCores = { [weak self] in self?.toggleCores() }
         // R-18: a Space change or a screen-configuration change closes the panel.
         Env.workspace.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
                                                      name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
@@ -297,9 +303,9 @@ final class StatusItem: NSObject {
         let window = panel ?? makePanel()
         panelOpen = true
         removeMonitor = Self.monitorClicks { [weak self] in self?.closePanel("clicked outside") }
-        let rows = shortScreenRows(button)
-        EventLog.write("panel: opened (\(why), \(rows) rows)")
-        sampler.panelOpened(rows: rows) // R-11: ps, top and the clock baseline at once
+        let layout = fittedLayout(button)
+        EventLog.write("panel: opened (\(why), \(layout.rows) rows, cores \(layout.cores.rawValue))")
+        sampler.panelOpened(layout) // R-11: ps, top, the clock and core baselines at once
         update() // builds the content (and the highlight)
         place(window) // on every open: a fade-out leaves the frame 4 pt up, and the item or screen may have moved
         if reduceMotion { // instant
@@ -344,16 +350,36 @@ final class StatusItem: NSObject {
     @objc private func spaceChanged() { closePanel("space changed", animated: false) }
     @objc private func screensChanged() { closePanel("screens changed", animated: false) }
 
-    /// R-17 short screen, at each open: 8 rows if the panel with 8 rows (and the stale footer, if it shows) fits
-    /// between the item's window bottom − 6 pt and the visible frame's bottom + 8 pt, else 5, else 0 (left out).
-    private func shortScreenRows(_ button: NSStatusBarButton) -> Int {
-        guard let anchor = Self.anchor(button) else { return 8 }
-        let clocks = Metrics.clockRows(hasSuper: true).map { ClockRow(label: $0.label, mhz: nil, measuring: true) } // always two rows
-        func height(_ rows: Int) -> CGFloat {
-            PanelView.height(Metrics.panel(sampler.snapshot, PanelExtras(clocks: clocks, rows: rows), now: Env.now()))
+    /// R-17 short screen, at each open and toggle: the first layout (`Metrics.panelLayout`) whose panel, with the stale
+    /// footer if it shows, fits between the item's window bottom − 6 pt and the visible frame's bottom + 8 pt.
+    private func fittedLayout(_ button: NSStatusBarButton) -> PanelLayout {
+        let preferred = PanelLayout(rows: 8, cores: Metrics.coresDisplay(expanded: coresExpanded))
+        guard let anchor = Self.anchor(button) else { return preferred }
+        let clocks = Metrics.clockRows(hasSuper: true).map { row in ClockRow(label: row.label, mhz: nil, measuring: true) } // always two rows
+        let coreShape = sampler.coreShape
+        let space = anchor.item.minY - 6 - (anchor.visible.minY + 8)
+        return Metrics.panelLayout(expanded: coresExpanded, space: space) { layout in
+            let extras = PanelExtras(clocks: clocks, layout: layout, coreLoads: coreShape)
+            return PanelView.height(Metrics.panel(sampler.snapshot, extras, now: Env.now()))
         }
-        return Metrics.processRows(height8: height(8), height5: height(5),
-                                   space: anchor.item.minY - 6 - (anchor.visible.minY + 8))
+    }
+
+    // MARK: Cores strip
+
+    /// Whether the strip looks expanded now: the open panel's layout, or the stored choice while closed.
+    private var coresLookExpanded: Bool {
+        guard panelOpen, let layout = sampler.extras?.layout else { return coresExpanded }
+        return layout.cores == .expanded
+    }
+
+    /// The strip's disclosure and the menu row: stores the opposite of what the strip shows and, while the panel is
+    /// open, fits the panel again (its top stays put, so the pointer stays on the disclosure).
+    func toggleCores() {
+        coresExpanded = !coresLookExpanded
+        Env.defaults.set(coresExpanded, forKey: Self.coresKey)
+        EventLog.write("cores: \(Metrics.coresDisplay(expanded: coresExpanded).rawValue)")
+        guard panelOpen, let button = items[anchored]?.button else { return }
+        sampler.panelLayoutChanged(fittedLayout(button))
     }
 
     /// The open panel's content, rebuilt only when it changes, then placed.
@@ -410,6 +436,8 @@ final class StatusItem: NSObject {
             row.isEnabled = Metrics.canHide(shown, g) // the last shown item stays
         }
         menu.addItem(.separator())
+        add("Show CPU Cores", #selector(toggleCoresRow), to: menu, on: coresExpanded)
+        menu.addItem(.separator())
         add("Launch at Login", #selector(toggleLaunchAtLogin), to: menu, on: LaunchAtLogin.isEnabled)
         add("Automatic Updates", #selector(toggleUpdates), to: menu, on: Updater.isEnabled)
         add("Check for Updates…", #selector(checkForUpdates), to: menu)
@@ -431,6 +459,7 @@ final class StatusItem: NSObject {
         guard let g = (sender.representedObject as? String).flatMap(Column.Glyph.init) else { return }
         setShown(Metrics.toggled(shown, g))
     }
+    @objc private func toggleCoresRow() { toggleCores() }
     @objc private func toggleLaunchAtLogin() { LaunchAtLogin.toggle() }
     @objc private func toggleUpdates() { Updater.toggle() }
     @objc private func checkForUpdates() { Updater.check(manual: true) }

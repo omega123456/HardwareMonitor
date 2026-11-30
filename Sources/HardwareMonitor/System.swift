@@ -203,6 +203,37 @@ class System {
             .map { [UInt8]($0) }
     }
 
+    /// `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`: each logical CPU's user, system, idle and nice ticks, in CPU
+    /// order. The kernel's array is freed here.
+    func coreTicks() -> [[UInt32]]? {
+        var cpuCount: natural_t = 0
+        var info: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpuCount, &info, &infoCount) == KERN_SUCCESS, let info else { return nil }
+        defer { vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), vm_size_t(Int(infoCount) * MemoryLayout<integer_t>.stride)) }
+        let states = Int(CPU_STATE_MAX)
+        return (0..<Int(cpuCount)).map { cpu in (0..<states).map { state in UInt32(bitPattern: info[cpu * states + state]) } }
+    }
+
+    /// The `IODeviceTree:/cpus` children: each one's `logical-cpu-id` and `cluster-type` bytes ("E", "M" or "P").
+    func cpuCores() -> [CoreEntry] {
+        let parent = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+        guard parent != 0 else { return [] }
+        defer { IOObjectRelease(parent) }
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(parent, kIODeviceTreePlane, &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var entries: [CoreEntry] = []
+        var child = IOIteratorNext(iterator)
+        while child != 0 {
+            entries.append(CoreEntry(logicalID: property(child, "logical-cpu-id") as? Int,
+                                     clusterType: (property(child, "cluster-type") as? Data).map { [UInt8]($0) }))
+            IOObjectRelease(child)
+            child = IOIteratorNext(iterator)
+        }
+        return entries
+    }
+
     /// The number of IOReport CPU performance-state channels (0 when the copy fails; `Frequency.available` decides).
     func ioReportChannelCount() -> Int {
         guard let channels = IOReportCopyChannelsInGroup(Self.cpuStats, Self.coreStates, 0, 0, 0)?.takeRetainedValue() else { return 0 }

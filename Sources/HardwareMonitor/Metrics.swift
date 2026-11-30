@@ -446,6 +446,36 @@ struct ProcessRow: Equatable {
     var display: String { name ?? command }
 }
 
+/// One `IODeviceTree:/cpus` child as `System` returns it: its `logical-cpu-id` and raw `cluster-type` bytes.
+struct CoreEntry: Equatable {
+    var logicalID: Int?
+    var clusterType: [UInt8]?
+}
+
+/// One row of the cores strip: a core type's label and each of its cores' load in CPU order; nil is not known yet.
+struct CoreGroup: Equatable {
+    var label: String
+    var loads: [Int?]
+}
+
+/// The cores strip's data: the groups (every load nil while measuring), or unavailable after 3 failed reads (R-3a).
+enum CoreLoads: Equatable {
+    case unavailable
+    case groups([CoreGroup])
+}
+
+/// How the cores strip shows: opened with its bars, as its one summary line, or left out on a short screen.
+enum CoresDisplay: String, Equatable {
+    case expanded, collapsed, hidden
+}
+
+/// What the short-screen check decides at each open and on each toggle (R-17): rows per process list (0 leaves the
+/// processes tile out) and how the cores strip shows.
+struct PanelLayout: Equatable {
+    var rows: Int
+    var cores: CoresDisplay
+}
+
 /// What only the open panel shows (R-11–R-13), dropped on close.
 struct PanelExtras: Equatable {
     /// `blank`: CPU before the first `ps` result (empty slots); `measuring`: memory before the first `top` result.
@@ -453,8 +483,29 @@ struct PanelExtras: Equatable {
     var cpu = List.blank
     var memory = List.measuring
     var clocks: [ClockRow] = []
-    /// Rows per list: 8, or 5 on a short screen; 0 leaves the processes tile out (R-17).
-    var rows = 8
+    var layout = PanelLayout(rows: 8, cores: .collapsed)
+    var coreLoads = CoreLoads.groups([])
+}
+
+/// The cores strip as drawn: the header's right-hand runs (cluster averages, or the core count while expanded), one
+/// line per core type while expanded (or one dim message), and the disclosure's accessibility label.
+struct CoresStrip: Equatable {
+    struct Line: Equatable {
+        var label: String
+        var loads: [Int?]
+        var average: Run
+        var spoken: String
+    }
+    var title: String
+    var expanded: Bool
+    var summary: [Run]
+    var lines: [Line]
+    var message: String?
+    var label: String
+
+    /// The disclosure's accessibility value and hint.
+    var value: String { expanded ? "Expanded" : "Collapsed" }
+    var hint: String { expanded ? "Hides each core's load." : "Shows each core's load." }
 }
 
 /// A run of text in the panel: its level's colour and weight, or dim (R-17).
@@ -508,9 +559,11 @@ struct ProcessList: Equatable {
     var label: String
 }
 
-/// Everything the panel shows (R-17): tiles in the 2-2-1-1 grid, the process lists (nil: left out), the stale footer.
+/// Everything the panel shows (R-17): tiles in the 2-2-1-1 grid with the cores strip (nil: left out) under the first
+/// row, the process lists (nil: left out), the stale footer.
 struct PanelContent: Equatable {
     var tiles: [Tile]
+    var cores: CoresStrip?
     var lists: [ProcessList]?
     var footer: String?
 }
@@ -545,10 +598,18 @@ extension Metrics {
     /// Super cores exist ⇔ `MCPU*` channels exist. `ECPU*` → Efficiency, `MCPU*` → Performance, `PCPU*` → Super with
     /// super cores, else Performance. ECPU is ignored on a chip with three core types.
     static func coreType(_ channel: String, hasSuper: Bool) -> CoreType? {
-        if channel.hasPrefix("ECPU") { return hasSuper ? nil : .efficiency }
-        if channel.hasPrefix("MCPU") { return .performance }
-        if channel.hasPrefix("PCPU") { return hasSuper ? .superCore : .performance }
-        return nil
+        guard let cluster = channel.first, channel.dropFirst().hasPrefix("CPU") else { return nil }
+        return coreType(cluster: cluster, hasSuper: hasSuper)
+    }
+
+    /// The cluster letter shared by the IOReport channel names and the device tree's `cluster-type`: E, M or P.
+    static func coreType(cluster: Character, hasSuper: Bool) -> CoreType? {
+        switch cluster {
+        case "E": hasSuper ? nil : .efficiency
+        case "M": .performance
+        case "P": hasSuper ? .superCore : .performance
+        default: nil
+        }
     }
 
     static func hasSuper(_ channels: [String]) -> Bool { channels.contains { $0.hasPrefix("MCPU") } }
@@ -585,6 +646,113 @@ extension Metrics {
 
     /// "2.5 GHz".
     static func gigahertz(_ mhz: Double) -> String { String(format: "%.1f GHz", (mhz / 100).rounded() / 10) }
+
+    // MARK: Cores (the panel's per-core strip)
+
+    static let coresTitle = "Cores"
+    private static let spokenCoresTitle = "CPU cores"
+    static let allCoresLabel = "All cores"
+
+    /// The `cluster-type` property's letter: its first byte ("M\0" → M); nil when the property is missing or empty.
+    static func clusterLetter(_ bytes: [UInt8]?) -> Character? {
+        guard let first = bytes?.first else { return nil }
+        return Character(Unicode.Scalar(first))
+    }
+
+    /// Each logical CPU's core type, indexed by `logical-cpu-id`, with the IOReport channels' rule (super cores exist
+    /// ⇔ an M cluster exists). Nil unless every CPU has exactly one id and a known type: a wrong label is worse than
+    /// none, so the strip then shows one "All cores" row.
+    static func coreTypes(_ entries: [CoreEntry]) -> [CoreType]? {
+        let letters = entries.map { entry in clusterLetter(entry.clusterType) }
+        let hasSuper = letters.contains("M")
+        var types = [CoreType?](repeating: nil, count: entries.count)
+        for (entry, letter) in zip(entries, letters) {
+            guard let id = entry.logicalID, types.indices.contains(id), let letter else { return nil }
+            types[id] = coreType(cluster: letter, hasSuper: hasSuper)
+        }
+        let resolved = types.compactMap { type in type }
+        let everyCoreResolved = !entries.isEmpty && resolved.count == entries.count
+        return everyCoreResolved ? resolved : nil
+    }
+
+    /// Each core's load from two `PROCESSOR_CPU_LOAD_INFO` reads, as `cpuPercent` (nil for a core with no ticks);
+    /// nil when the reads have different core counts.
+    static func coreLoads(from earlier: [[UInt32]], to later: [[UInt32]]) -> [Int?]? {
+        guard earlier.count == later.count else { return nil }
+        return zip(earlier, later).map { earlierTicks, laterTicks in cpuPercent(from: earlierTicks, to: laterTicks) }
+    }
+
+    /// The strip's rows in the clock rows' order (Efficiency or Super, then Performance), each with its cores' loads in
+    /// CPU order; one "All cores" row when the types are unknown or don't match the cores read.
+    static func coreGroups(_ loads: [Int?], types: [CoreType]?) -> [CoreGroup] {
+        guard let types = typesMatching(types, count: loads.count) else { return [CoreGroup(label: allCoresLabel, loads: loads)] }
+        return clockRows(hasSuper: types.contains(.superCore)).compactMap { row in
+            let rowLoads = zip(types, loads).filter { type, _ in type == row.type }.map { _, load in load }
+            return rowLoads.isEmpty ? nil : CoreGroup(label: row.label, loads: rowLoads)
+        }
+    }
+
+    private static func typesMatching(_ types: [CoreType]?, count: Int) -> [CoreType]? {
+        guard let types else { return nil }
+        guard types.count == count else { return nil }
+        return types
+    }
+
+    /// The mean of the known loads, rounded; nil while none is known.
+    static func averageLoad(_ loads: [Int?]) -> Int? {
+        let known = loads.compactMap { load in load }
+        guard !known.isEmpty else { return nil }
+        return Int((Double(known.reduce(0, +)) / Double(known.count)).rounded())
+    }
+
+    /// The cores strip for `display` (nil while left out): collapsed, the header carries each type's average
+    /// ("Super 52% · Performance 24%"); expanded, the core count and one line per type. "Measuring…" until the first
+    /// loads, "Unavailable" after 3 failed reads.
+    static func coresStrip(_ loads: CoreLoads, display: CoresDisplay) -> CoresStrip? {
+        guard display != .hidden else { return nil }
+        let expanded = display == .expanded
+        guard case .groups(let groups) = loads else { return unavailableStrip(expanded: expanded) }
+        let measuring = groups.allSatisfy { group in averageLoad(group.loads) == nil }
+        let lines = expanded ? groups.map(coreLine) : []
+        let label = measuring ? spokenCoresTitle + ", measuring" : ([spokenCoresTitle] + groups.map(spokenAverage)).joined(separator: ", ")
+        return CoresStrip(title: coresTitle, expanded: expanded, summary: summary(groups, expanded: expanded, measuring: measuring),
+                          lines: lines, message: nil, label: label)
+    }
+
+    private static func unavailableStrip(expanded: Bool) -> CoresStrip {
+        let unavailable = "Unavailable"
+        let summary = expanded ? [] : [Run(text: unavailable, dim: true)]
+        return CoresStrip(title: coresTitle, expanded: expanded, summary: summary, lines: [],
+                          message: expanded ? unavailable : nil, label: spokenCoresTitle + ", unavailable")
+    }
+
+    private static let summarySeparator = Run(text: " · ", dim: true)
+
+    private static func percentText(_ percent: Int) -> String { "\(percent)%" }
+
+    /// The header's right-hand runs: "18 cores" while expanded, "Measuring…", or each type's dim name and its average.
+    private static func summary(_ groups: [CoreGroup], expanded: Bool, measuring: Bool) -> [Run] {
+        if expanded { return [Run(text: "\(groups.reduce(0) { total, group in total + group.loads.count }) cores", dim: true)] }
+        if measuring { return [Run(text: "Measuring…", dim: true)] }
+        let perGroup = groups.map { group in
+            [Run(text: group.label + " ", dim: true), Run(text: averageLoad(group.loads).map(percentText) ?? "—")]
+        }
+        return Array(perGroup.joined(separator: [summarySeparator]))
+    }
+
+    /// "Super 52 percent", "Super unavailable".
+    private static func spokenAverage(_ group: CoreGroup) -> String {
+        group.label + (averageLoad(group.loads).map { average in " \(average) percent" } ?? " unavailable")
+    }
+
+    /// One expanded line: its label, the bars, the average, and "Super, 6 cores, average 52 percent. Core 1, 9 percent."
+    private static func coreLine(_ group: CoreGroup) -> CoresStrip.Line {
+        let average = averageLoad(group.loads)
+        let head = "\(group.label), \(group.loads.count) cores, " + (average.map { known in "average \(known) percent" } ?? "measuring")
+        let cores = group.loads.enumerated().compactMap { index, load in load.map { known in "Core \(index + 1), \(known) percent" } }
+        return CoresStrip.Line(label: group.label, loads: group.loads, average: average.map { known in Run(text: percentText(known)) } ?? Run(text: "—", dim: true),
+                               spoken: ([head] + cores).joined(separator: ". ") + ".")
+    }
 
     // MARK: Processes (R-12; command lines and naming rule from exelban/Stats `ProcessReader`)
 
@@ -706,10 +874,21 @@ extension Metrics {
         return gb < 0.1 ? "<0.1 GB" : String(format: "%.1f GB", gb)
     }
 
-    /// Rows per list at open (R-17): 8 if the panel with 8 rows fits the space below the item, else 5, else 0 (the
-    /// processes tile is left out).
-    static func processRows(height8: CGFloat, height5: CGFloat, space: CGFloat) -> Int {
-        height8 <= space ? 8 : height5 <= space ? 5 : 0
+    /// The cores strip as the stored choice asks for it, before the short-screen check.
+    static func coresDisplay(expanded: Bool) -> CoresDisplay { expanded ? .expanded : .collapsed }
+
+    /// The panel's layout at open and on each toggle (R-17): the first that fits the space below the item. Lists go
+    /// from 8 rows to 5 first, then the cores strip stays collapsed for this open (the stored choice is kept), then the
+    /// processes tile is left out, then the strip.
+    static func panelLayout(expanded: Bool, space: CGFloat, height: (PanelLayout) -> CGFloat) -> PanelLayout {
+        let preferred = coresDisplay(expanded: expanded)
+        let candidates = [
+            PanelLayout(rows: 8, cores: preferred),
+            PanelLayout(rows: 5, cores: preferred),
+            PanelLayout(rows: 5, cores: .collapsed),
+            PanelLayout(rows: 0, cores: .collapsed),
+        ]
+        return candidates.first { candidate in height(candidate) <= space } ?? PanelLayout(rows: 0, cores: .hidden)
     }
 
     // MARK: Panel strings (R-17)
@@ -921,10 +1100,12 @@ extension Metrics {
 
     /// The whole panel from the snapshot and the extras (nil extras: before the first round).
     static func panel(_ s: Snapshot, _ e: PanelExtras, now: Date) -> PanelContent {
-        PanelContent(tiles: [usageTile(.cpu, "CPU", usage: s.cpu, busy: s.cpuLevel, temp: s.cpuTemp, history: s.cpuHistory, clocks: e.clocks),
-                             usageTile(.gpu, "GPU", usage: s.gpu, busy: s.gpuLevel, temp: s.gpuTemp, history: s.gpuHistory),
-                             memoryTile(s.memory), diskTile(s.disk), powerTile(s)],
-                     lists: e.rows > 0 ? [processList(e.cpu, memory: false, slots: e.rows), processList(e.memory, memory: true, slots: e.rows)] : nil,
-                     footer: staleFooter(s.time, now: now))
+        let rows = e.layout.rows
+        return PanelContent(tiles: [usageTile(.cpu, "CPU", usage: s.cpu, busy: s.cpuLevel, temp: s.cpuTemp, history: s.cpuHistory, clocks: e.clocks),
+                                    usageTile(.gpu, "GPU", usage: s.gpu, busy: s.gpuLevel, temp: s.gpuTemp, history: s.gpuHistory),
+                                    memoryTile(s.memory), diskTile(s.disk), powerTile(s)],
+                            cores: coresStrip(e.coreLoads, display: e.layout.cores),
+                            lists: rows > 0 ? [processList(e.cpu, memory: false, slots: rows), processList(e.memory, memory: true, slots: rows)] : nil,
+                            footer: staleFooter(s.time, now: now))
     }
 }

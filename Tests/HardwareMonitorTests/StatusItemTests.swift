@@ -129,7 +129,7 @@ extension Desktop {
             let menu = item.makeMenu()
             #expect(menu.items.map { $0.isSeparatorItem ? "-" : $0.title }.dropFirst(2)
                     == ["Show in Menu Bar", "CPU", "GPU", "Memory", "Power", "Disk", "-",
-                        "Launch at Login", "Automatic Updates", "Check for Updates…", "-", "Quit HardwareMonitor"])
+                        "Show CPU Cores", "-", "Launch at Login", "Automatic Updates", "Check for Updates…", "-", "Quit HardwareMonitor"])
             #expect(menu.items.first?.title.hasPrefix("HardwareMonitor Dev ") == true && menu.items.first?.isEnabled == false)
 
             // Launch at Login: registering may need approval in System Settings; on again unregisters.
@@ -188,10 +188,10 @@ extension Desktop {
             #expect(!item.panelOpen)
             h.advance(0.01)
             #expect(item.panelOpen && shown(item) && item.items[.cpu]?.button?.isHighlighted == true && h.monitorInstalls == 1)
-            #expect(sampler.extras?.rows == 8 && h.system.samples == 1)
-            #expect(h.log.contains("panel: opened (hover, 8 rows)"))
+            #expect(sampler.extras?.layout.rows == 8 && h.system.samples == 1)
+            #expect(h.log.contains("panel: opened (hover, 8 rows, cores collapsed)"))
             #expect(item.panelView.panel?.content.tiles.count == 5 && item.panelView.panel?.content.lists?.count == 2)
-            #expect(item.panelView.frame.size == CGSize(width: 368, height: 679)) // layout B with 8 rows
+            #expect(item.panelView.frame.size == CGSize(width: 368, height: 713)) // layout B with 8 rows and the collapsed cores strip
             item.itemTrackers[.cpu]!.entered() // already open: nothing
             #expect(h.armed.filter { $0 == 0.3 }.isEmpty)
             h.advance(1)
@@ -216,7 +216,7 @@ extension Desktop {
             #expect(item.anchored == .disk && item.items[.disk]?.button?.isHighlighted == true && item.items[.gpu]?.button?.isHighlighted == false)
             #expect(try #require(item.panel?.frame).maxX == 1300 && h.log.contains("panel: moved (disk)"))
             h.advance(1)
-            #expect(item.panelOpen && sampler.extras?.rows == extras?.rows && h.monitorInstalls == 1) // the close was cancelled
+            #expect(item.panelOpen && sampler.extras?.layout.rows == extras?.layout.rows && h.monitorInstalls == 1) // the close was cancelled
             item.handle(mouseUp(.leftMouseUp), on: .memory)
             #expect(item.panelOpen && item.anchored == .memory)
             item.handle(mouseUp(.leftMouseUp), on: .memory)
@@ -294,7 +294,7 @@ extension Desktop {
             let (item, _) = item()
             item.handle(mouseUp(.leftMouseUp))
             let frame = try #require(item.panel?.frame)
-            #expect(frame == CGRect(x: 1700 - 368, y: 1093 - 6 - 679, width: 368, height: 679))
+            #expect(frame == CGRect(x: 1700 - 368, y: 1093 - 6 - 713, width: 368, height: 713))
             #expect(h.animations.count == 1 && h.animations[0].startAlpha == 0 && h.animations[0].endAlpha == 1
                     && h.animations[0].startFrame == frame.offsetBy(dx: 0, dy: 4))
             item.handle(mouseUp(.leftMouseUp))
@@ -355,13 +355,13 @@ extension Desktop {
         /// no `ps`/`top`) when 5 don't fit either.
         @Test func shortScreen() async {
             let (item, sampler) = item()
-            h.visibleFrame = CGRect(x: 0, y: 1093 - 6 - 8 - 679, width: 1728, height: 679) // exactly fits 8 rows
+            h.visibleFrame = CGRect(x: 0, y: 1093 - 6 - 8 - 713, width: 1728, height: 713) // exactly fits 8 rows
             item.handle(mouseUp(.leftMouseUp))
-            #expect(sampler.extras?.rows == 8)
+            #expect(sampler.extras?.layout.rows == 8)
             item.handle(mouseUp(.leftMouseUp))
             h.visibleFrame.origin.y += 1
             item.handle(mouseUp(.leftMouseUp))
-            #expect(sampler.extras?.rows == 5 && item.panelView.frame.height == 619)
+            #expect(sampler.extras?.layout.rows == 5 && item.panelView.frame.height == 653)
             #expect(item.panelView.panel?.content.lists?.map(\.note) == ["5 of 8", "5 of 8"])
             h.advance(1)
             await h.until { sampler.extras?.memory != .measuring && sampler.extras?.cpu != .blank }
@@ -370,12 +370,81 @@ extension Desktop {
             let launched = (h.launches("ps").count, h.launches("top").count)
             h.visibleFrame.origin.y += 60
             item.handle(mouseUp(.leftMouseUp))
-            #expect(sampler.extras?.rows == 0 && item.panelView.panel?.content.lists == nil && item.panelView.frame.height == 477)
-            #expect(h.log.contains("panel: opened (click, 0 rows)"))
+            #expect(sampler.extras?.layout.rows == 0 && item.panelView.panel?.content.lists == nil && item.panelView.frame.height == 511)
+            #expect(h.log.contains("panel: opened (click, 0 rows, cores collapsed)"))
             h.advance(3)
             await settle(0.3)
             #expect(h.launches("ps").count == launched.0 && h.launches("top").count == launched.1)
             #expect(h.system.samples >= 4) // the rounds still sample clocks
+            item.handle(mouseUp(.leftMouseUp))
+        }
+
+        /// The cores strip: collapsed by default with each type's average. Its disclosure (click or VoiceOver press)
+        /// expands it in place, the panel growing downward under the same top, and stores the choice; the menu row does
+        /// the same while closed; a short screen shows it collapsed for one open without changing the choice.
+        @Test func coresStrip() throws {
+            Processes.commands = [.ps: h.script("ps", "exec sleep 30"), .top: h.script("top", "exec sleep 30")]
+            let (item, sampler) = item()
+            func disclosure() throws -> Disclosure { try #require(item.panelView.coresView?.subviews.first as? Disclosure) }
+            func row() -> NSMenuItem? { item.makeMenu().items.first { entry in entry.title == "Show CPU Cores" } }
+            #expect(!item.coresExpanded && row()?.state == .off)
+            item.handle(mouseUp(.leftMouseUp))
+            #expect(item.panelView.panel?.content.cores?.summary == [Run(text: "Measuring…", dim: true)])
+            h.advance(1)
+            #expect(item.panelView.panel?.content.cores?.summary.map(\.text) == ["Super ", "45%", " · ", "Performance ", "15%"])
+            #expect(try disclosure().acceptsFirstMouse(for: nil))
+            #expect(try disclosure().accessibilityLabel() == "CPU cores, Super 45 percent, Performance 15 percent")
+            #expect(try disclosure().accessibilityValue() as? String == "Collapsed")
+            let top = try #require(item.panel?.frame.maxY)
+
+            try disclosure().mouseDown(with: mouseUp(.leftMouseDown))
+            #expect(item.coresExpanded && h.defaults.bool(forKey: StatusItem.coresKey) && h.log.contains("cores: expanded"))
+            #expect(sampler.extras?.layout == PanelLayout(rows: 8, cores: .expanded))
+            #expect(item.panelView.frame.height == 783 && item.panel?.frame.maxY == top)
+            #expect(item.panelView.panel?.content.cores?.lines.map(\.label) == ["Super", "Performance"])
+            #expect(try disclosure().accessibilityValue() as? String == "Expanded")
+
+            #expect(try disclosure().accessibilityPerformPress())
+            #expect(!item.coresExpanded && !h.defaults.bool(forKey: StatusItem.coresKey))
+            #expect(sampler.extras?.layout.cores == .collapsed && item.panelView.frame.height == 713)
+            item.handle(mouseUp(.leftMouseUp))
+
+            // The menu row, while closed: the next open is expanded.
+            let entry = try #require(row())
+            NSApp.sendAction(try #require(entry.action), to: entry.target, from: entry)
+            #expect(item.coresExpanded && row()?.state == .on)
+            item.handle(mouseUp(.leftMouseUp))
+            #expect(sampler.extras?.layout == PanelLayout(rows: 8, cores: .expanded) && item.panelView.frame.height == 783)
+            #expect(h.log.contains("panel: opened (click, 8 rows, cores expanded)"))
+            item.handle(mouseUp(.leftMouseUp))
+
+            // A short screen: 5 rows first, then collapsed for this open; the stored choice stays.
+            h.visibleFrame = CGRect(x: 0, y: 1093 - 6 - 8 - 723, width: 1728, height: 723)
+            item.handle(mouseUp(.leftMouseUp))
+            #expect(sampler.extras?.layout == PanelLayout(rows: 5, cores: .expanded) && item.panelView.frame.height == 723)
+            item.handle(mouseUp(.leftMouseUp))
+            h.visibleFrame.origin.y += 1
+            item.handle(mouseUp(.leftMouseUp))
+            #expect(sampler.extras?.layout == PanelLayout(rows: 5, cores: .collapsed) && item.coresExpanded)
+            item.handle(mouseUp(.leftMouseUp))
+            let next = StatusItem(sampler: Sampler())
+            #expect(next.coresExpanded) // the next launch keeps the choice
+        }
+
+        /// Hovering the disclosure line draws its triangle and title at full strength; leaving it or the panel ends that.
+        @Test func coresHover() throws {
+            let (item, _) = item()
+            item.handle(mouseUp(.leftMouseUp))
+            let strip = try #require(item.panelView.coresView?.frame)
+            item.panelView.pointerMoved(to: NSPoint(x: strip.midX, y: strip.minY + 10))
+            #expect(item.panelView.hoveringCores)
+            h.advance(1) // the panel is rebuilt with new data: still hovered
+            #expect(item.panelView.hoveringCores)
+            item.panelView.pointerMoved(to: NSPoint(x: strip.midX, y: strip.minY - 10))
+            #expect(!item.panelView.hoveringCores)
+            item.panelView.pointerMoved(to: NSPoint(x: strip.midX, y: strip.minY + 10))
+            item.panelView.mouseExited(with: NSEvent())
+            #expect(!item.panelView.hoveringCores)
             item.handle(mouseUp(.leftMouseUp))
         }
 
@@ -397,7 +466,7 @@ extension Desktop {
             h.now = h.now.addingTimeInterval(8)
             item.update()
             #expect(item.panelView.panel?.content.footer == "Stale · 14 s ago")
-            #expect(item.panelView.frame.height == 702) // 679 + 8 pt gap + the 15 pt footer
+            #expect(item.panelView.frame.height == 736) // 713 + 8 pt gap + the 15 pt footer
             item.closePanel("test", animated: false)
             #expect(sampler.extras == nil)
         }

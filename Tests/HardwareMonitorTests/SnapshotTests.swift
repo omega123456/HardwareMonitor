@@ -119,6 +119,8 @@ extension Desktop {
             case procsMemoryMeasuring, procsMemoryUnavailable, procsCPUUnavailable
             case clocksM1, clocksMeasuring, clocksUnavailable, shortScreen, shortScreenLeftOut
             case chargingContrast, chargingSolid
+            case coresExpanded, coresExpandedLight, coresExpandedContrast, coresHover, coresMeasuring, coresUnavailable
+            case coresM1, coresUltra, coresAllCores
 
             var light: Bool { rawValue.hasSuffix("Light") }
             var fixture: Fixture {
@@ -149,7 +151,9 @@ extension Desktop {
                     Metrics.clocks(f.channels, tables: Metrics.clockTables(generation: generation) { f.tables["pmgr/\($0)"] },
                                    hasSuper: Metrics.hasSuper(f.channels.map(\.name)))
                 }
-                var e = PanelExtras(cpu: .rows(procs.cpu), memory: .rows(procs.memory), clocks: clocks(Fixture.clocksM5, generation: 5))
+                var e = PanelExtras(cpu: .rows(procs.cpu), memory: .rows(procs.memory), clocks: clocks(Fixture.clocksM5, generation: 5),
+                                    coreLoads: fixture.cores())
+                let m5Types = Metrics.coreTypes(SelfTest.coreEntries(Fixture.m5Clusters))
                 switch self {
                 case .procsMemoryMeasuring: e.memory = .measuring
                 case .procsMemoryUnavailable: e.memory = .unavailable
@@ -157,8 +161,27 @@ extension Desktop {
                 case .clocksM1: e.clocks = clocks(Fixture.clocksM1, generation: 1)
                 case .clocksMeasuring: e.clocks = e.clocks.map { ClockRow(label: $0.label, mhz: nil, measuring: true) }
                 case .clocksUnavailable: e.clocks = e.clocks.map { ClockRow(label: $0.label, mhz: nil) }
-                case .shortScreen: e.rows = 5
-                case .shortScreenLeftOut: e.rows = 0
+                case .shortScreen: e.layout.rows = 5
+                case .shortScreenLeftOut: e.layout.rows = 0
+                case .coresExpanded, .coresExpandedLight, .coresExpandedContrast: e.layout.cores = .expanded
+                case .coresMeasuring:
+                    e.layout.cores = .expanded
+                    e.coreLoads = .groups(Metrics.coreGroups(Array(repeating: nil, count: 18), types: m5Types))
+                case .coresUnavailable:
+                    e.layout.cores = .expanded
+                    e.coreLoads = .unavailable
+                case .coresM1:
+                    e.layout.cores = .expanded
+                    e.clocks = clocks(Fixture.clocksM1, generation: 1)
+                    e.coreLoads = Fixture(coreLoads: [9, 14, 6, 11, 62, 48, 33, 71], clusters: "EEEEPPPP").cores()
+                case .coresUltra: // M3 Ultra: 8 Efficiency, 24 Performance (wrapped onto two lines of 12)
+                    e.layout.cores = .expanded
+                    let performance = (0..<24).map { core in UInt32(20 + (core * 37) % 70) }
+                    e.coreLoads = Fixture(coreLoads: [7, 12, 5, 9, 15, 4, 8, 11] + performance,
+                                          clusters: String(repeating: "E", count: 8) + String(repeating: "P", count: 24)).cores()
+                case .coresAllCores: // the device tree didn't give every core a type: one row, wrapped onto two lines of 9
+                    e.layout.cores = .expanded
+                    e.coreLoads = .groups(Metrics.coreGroups(Fixture.coreLoadsM5.map { load in Int(load) }, types: nil))
                 default: break
                 }
                 return e
@@ -192,7 +215,7 @@ extension Desktop {
         @Test(arguments: PanelCase.allCases)
         func panel(_ c: PanelCase) {
             let h = Harness(c.fixture)
-            h.ws.contrast = c == .chargingContrast
+            h.ws.contrast = [PanelCase.chargingContrast, .coresExpandedContrast].contains(c)
             h.ws.solid = c == .chargingSolid
             let appearance = NSAppearance(named: c.light ? .aqua : .darkAqua)!
             Style.appearanceOverride = appearance
@@ -206,6 +229,7 @@ extension Desktop {
             let view = PanelView()
             view.appearance = appearance
             view.show(Panel(content: Metrics.panel(snapshot, c.extras, now: now), style: Style.current(for: appearance)))
+            if c == .coresHover, let strip = view.coresView?.frame { view.pointerMoved(to: NSPoint(x: strip.midX, y: strip.midY)) }
             assertSnapshot(of: Self.render(view, light: c.light), as: imageStrategy, named: c.rawValue, testName: "Panel")
         }
 

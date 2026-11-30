@@ -27,6 +27,8 @@ final class Sampler {
     private let ps = Processes(.ps), top = Processes(.top)
     /// Created on the first panel open (DVFS tables and the IOReport subscription, DD-3).
     private var frequency: Frequency?
+    /// Created on the first panel open (each core's type from the device tree, DD-3).
+    private lazy var cores = Cores()
     private var rounds = 0, topBusy = false
     private var ticks = 0
 
@@ -195,13 +197,14 @@ final class Sampler {
 
     // MARK: Panel-only work (R-11): zero cost while the panel is closed
 
-    /// The panel opened with `rows` per list (0: the processes tile is left out): a round at once (`ps` and the clock
-    /// baseline), then one every 1 s from each round's start; `top` from the second round, every `topRounds`.
-    func panelOpened(rows: Int) {
+    /// The panel opened with `layout` (rows per list, 0 leaving the processes tile out, and the cores strip): a round
+    /// at once (`ps`, the clock and core baselines), then one every 1 s from each round's start; `top` from the second
+    /// round, every `topRounds`.
+    func panelOpened(_ layout: PanelLayout) {
         guard !paused, extras == nil else { return }
         if frequency == nil { frequency = Frequency(generation: thermal.chip.generation) }
         let old = needed
-        extras = PanelExtras(rows: rows)
+        extras = PanelExtras(layout: layout)
         reconfigure(from: old) // the tiles of hidden items are read from now on
         snapshot.dcIn = dcIn.update(power.dcIn()) // the "Adapter in" row, read only while open
         rounds = 0
@@ -218,6 +221,7 @@ final class Sampler {
         ps.cancel()
         top.cancel()
         frequency?.reset()
+        cores.reset()
         let old = needed
         extras = nil
         dcIn = .init()
@@ -225,12 +229,25 @@ final class Sampler {
         reconfigure(from: old) // forgets the metrics only the panel needed
     }
 
+    /// The cores strip's shape before any load is known, for the short-screen check at open (R-17).
+    var coreShape: CoreLoads { cores.measuring }
+
+    /// The open panel's layout changed (the cores strip was toggled): the next round follows it.
+    func panelLayoutChanged(_ layout: PanelLayout) {
+        guard extras != nil else { return }
+        extras?.layout = layout
+        onChange()
+    }
+
     /// One round: `ps`, and `top` every `topRounds` (single flight each; skipped when the processes tile is left out),
     /// one clock sample (the first after opening is the baseline; a window that started while `top` ran only
-    /// re-baselines and the rows keep the last clean reading, R-13), the next round 1 s after this one started.
+    /// re-baselines and the rows keep the last clean reading, R-13), one core-load sample unless the strip is left out,
+    /// the next round 1 s after this one started.
     private func round() {
-        guard let rows = extras?.rows else { return }
+        guard let layout = extras?.layout else { return }
+        let rows = layout.rows
         let started = Env.now()
+        if layout.cores != .hidden { extras?.coreLoads = cores.sample() }
         if rows > 0 { // the processes tile is shown
             ps.start(slots: rows) { [weak self] in self?.listed($0, memory: false) }
             if rounds % Self.topRounds == 1 { top.start(slots: rows) { [weak self] in self?.listed($0, memory: true) } }

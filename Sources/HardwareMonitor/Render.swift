@@ -282,10 +282,26 @@ struct Panel: Equatable {
 }
 
 /// A flipped view that draws through a closure: the panel's box, tiles and lists.
-final class Drawn: NSView {
+class Drawn: NSView {
     var paint: (Drawn) -> Void = { _ in }
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) { paint(self) }
+}
+
+/// The cores strip's disclosure line: the panel's only control. It takes the first click although the panel is never
+/// key, and acts on mouse-down, since the panel rebuilds its views while the data changes.
+final class Disclosure: Drawn {
+    var press: () -> Void = {}
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        let action = press
+        action()
+    }
+    override func accessibilityPerformPress() -> Bool {
+        let action = press
+        action()
+        return true
+    }
 }
 
 /// The panel's content view (the artifact's `.panel`, layout B): a menu-material blur forced active (the app is never
@@ -299,6 +315,18 @@ final class PanelView: NSView {
     let effect = NSVisualEffectView()
     let box = Drawn()
     private(set) var panel: Panel?
+    /// The cores strip's disclosure was clicked or pressed (VoiceOver).
+    var onToggleCores: () -> Void = {}
+    /// The cores strip and its disclosure line, in this view's coordinates, while the strip shows.
+    private(set) var coresView: Drawn?
+    private var disclosureFrame: CGRect?
+    /// The pointer is over the disclosure line: its triangle and title draw at full strength.
+    private(set) var hoveringCores = false {
+        didSet {
+            guard oldValue != hoveringCores else { return }
+            coresView?.needsDisplay = true
+        }
+    }
 
     override var isFlipped: Bool { true }
 
@@ -315,7 +343,15 @@ final class PanelView: NSView {
         effect.maskImage?.resizingMode = .stretch
         addSubview(effect)
         addSubview(box)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
+
+    override func mouseMoved(with event: NSEvent) { pointerMoved(to: convert(event.locationInWindow, from: nil)) }
+    override func mouseExited(with event: NSEvent) { hoveringCores = false }
+
+    /// The pointer moved to `point` (this view's coordinates).
+    func pointerMoved(to point: NSPoint) { hoveringCores = disclosureFrame?.contains(point) ?? false }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
@@ -323,6 +359,7 @@ final class PanelView: NSView {
 
     private enum Block {
         case tile(Tile)
+        case cores(CoresStrip)
         case lists([ProcessList])
         case footer(String)
     }
@@ -337,8 +374,8 @@ final class PanelView: NSView {
 
     private static let footerLine: CGFloat = 15
 
-    /// The blocks' frames: CPU · GPU, Memory · Disk (tiles in a row share the row's height), Power, the lists, the
-    /// footer; and the box height in whole points (the window can't be fractional).
+    /// The blocks' frames: CPU · GPU, the cores strip, Memory · Disk (tiles in a row share the row's height), Power,
+    /// the lists, the footer; and the box height in whole points (the window can't be fractional).
     private static func layout(_ c: PanelContent) -> (blocks: [(Block, CGRect)], height: CGFloat) {
         var blocks: [(Block, CGRect)] = []
         var y = padding
@@ -349,6 +386,10 @@ final class PanelView: NSView {
                 blocks.append((.tile(tile), CGRect(x: padding + CGFloat(i) * (half + gap), y: y, width: half, height: h)))
             }
             y += h + gap
+            guard pair.startIndex == 0, let cores = c.cores else { continue }
+            let stripHeight = coresHeight(cores)
+            blocks.append((.cores(cores), CGRect(x: padding, y: y, width: content, height: stripHeight)))
+            y += stripHeight + gap
         }
         blocks.append((.tile(t[4]), CGRect(x: padding, y: y, width: content, height: tileHeight(t[4]))))
         y += tileHeight(t[4])
@@ -371,9 +412,12 @@ final class PanelView: NSView {
 
     /// Rebuilds the blocks for `p` and resizes to fit.
     func show(_ p: Panel) {
+        let wasCollapsed = panel?.content.cores?.expanded == false
         panel = p
         let s = p.style
         box.subviews.forEach { $0.removeFromSuperview() }
+        coresView = nil
+        disclosureFrame = nil
         let (blocks, height) = Self.layout(p.content)
         for (block, frame) in blocks {
             let view = Drawn(frame: frame)
@@ -383,6 +427,8 @@ final class PanelView: NSView {
                 view.setAccessibilityElement(true)
                 view.setAccessibilityRole(.group)
                 view.setAccessibilityLabel(t.label)
+            case .cores(let strip):
+                buildCores(strip, s, in: view, wasCollapsed: wasCollapsed)
             case .lists(let lists):
                 view.paint = { v in
                     Self.tileBackground(v.bounds, s)
@@ -416,6 +462,179 @@ final class PanelView: NSView {
         }
         box.needsDisplay = true
         window?.invalidateShadow() // the native shadow follows the new shape
+    }
+
+    // MARK: Cores strip
+
+    /// The strip, 354 pt wide: the 26 pt disclosure line (the 18 pt header with 4 pt above and below); expanded, 2 pt,
+    /// one line of bars per core type 6 pt apart (28 pt, 62 pt when a type wraps onto two lines), and 6 pt below.
+    static let disclosureHeight: CGFloat = 26
+    private static let headerTop: CGFloat = 4, headerLine: CGFloat = 18, bodyTop: CGFloat = 2, bodyBottom: CGFloat = 6
+    private static let barHeight: CGFloat = 28, barLineGap: CGFloat = 6
+    /// The "Unavailable" body keeps the two-line height.
+    private static let messageHeight: CGFloat = 2 * barHeight + barLineGap
+    /// The disclosure line: the triangle (8 × 8) at 8, the CPU glyph at 20, "Cores" at 39, the summary right-aligned.
+    private static let triangleX: CGFloat = 8, triangleSize: CGFloat = 8, coresGlyphX: CGFloat = 20, coresGlyphSize: CGFloat = 14
+    private static let coresTitleX: CGFloat = 39
+    /// The triangle's corners are given on an 8-unit grid and scaled to its box.
+    private static let triangleGrid: CGFloat = 8
+    /// A bar line: the type's label at 8 (72 pt), the bars at 88 (214 pt), the average right-aligned 8 pt from the edge.
+    private static let stripInset: CGFloat = 8, coreLabelWidth: CGFloat = 72, barsX: CGFloat = 88, barsWidth: CGFloat = 214
+    /// A bar every `pitch` = min(18, 214 ÷ the widest line's bar count), 4 pt apart, never narrower than 3 pt; more than
+    /// 16 cores of one type wrap onto two lines.
+    private static let maxPitch: CGFloat = 18, barGap: CGFloat = 4, minBarWidth: CGFloat = 3, maxBarsPerLine = 16
+
+    private static func barLines(_ count: Int) -> Int { count > maxBarsPerLine ? 2 : 1 }
+
+    private static func barsPerLine(_ count: Int) -> Int {
+        let lines = barLines(count)
+        return (count + lines - 1) / lines
+    }
+
+    private static func lineHeight(_ line: CoresStrip.Line) -> CGFloat {
+        let lines = CGFloat(barLines(line.loads.count))
+        return lines * barHeight + (lines - 1) * barLineGap
+    }
+
+    private static func coresBodyHeight(_ strip: CoresStrip) -> CGFloat {
+        guard strip.message == nil else { return messageHeight }
+        let heights = strip.lines.map(lineHeight)
+        return heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * barLineGap
+    }
+
+    private static func coresHeight(_ strip: CoresStrip) -> CGFloat {
+        guard strip.expanded else { return disclosureHeight }
+        return disclosureHeight + bodyTop + coresBodyHeight(strip) + bodyBottom
+    }
+
+    /// The strip's views: the tinted block with the disclosure line drawn on it, the disclosure itself (the click
+    /// target and an accessibility button), and while expanded the body, one accessibility group per line. The body
+    /// fades in over 120 ms when the strip has just opened, unless Reduce Motion is on.
+    private func buildCores(_ strip: CoresStrip, _ s: Style, in view: Drawn, wasCollapsed: Bool) {
+        coresView = view
+        view.paint = { [unowned self] block in
+            Self.tileBackground(block.bounds, s)
+            Self.drawDisclosure(strip, s, width: block.bounds.width, hovering: hoveringCores)
+        }
+        let disclosure = Disclosure(frame: CGRect(x: 0, y: 0, width: view.frame.width, height: Self.disclosureHeight))
+        disclosure.press = { [unowned self] in onToggleCores() }
+        disclosure.setAccessibilityElement(true)
+        disclosure.setAccessibilityRole(.button)
+        disclosure.setAccessibilityLabel(strip.label)
+        disclosure.setAccessibilityValue(strip.value)
+        disclosure.setAccessibilityHelp(strip.hint)
+        view.addSubview(disclosure)
+        disclosureFrame = CGRect(origin: view.frame.origin, size: disclosure.frame.size)
+        guard strip.expanded else { return }
+        let body = Drawn(frame: CGRect(x: 0, y: Self.disclosureHeight + Self.bodyTop, width: view.frame.width,
+                                       height: Self.coresBodyHeight(strip)))
+        body.paint = { Self.drawCoresBody(strip, s, width: $0.bounds.width) }
+        addLineGroups(strip, to: body)
+        view.addSubview(body)
+        let justExpanded = wasCollapsed && !Env.workspace.accessibilityDisplayShouldReduceMotion
+        guard justExpanded else { return }
+        body.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = StatusItem.fade
+            body.animator().alphaValue = 1
+        }
+    }
+
+    /// One accessibility group per bar line (the bars themselves are not elements), or the message as static text.
+    private func addLineGroups(_ strip: CoresStrip, to body: Drawn) {
+        if let message = strip.message {
+            body.setAccessibilityElement(true)
+            body.setAccessibilityRole(.staticText)
+            body.setAccessibilityLabel(message)
+            return
+        }
+        var top: CGFloat = 0
+        for line in strip.lines {
+            let height = Self.lineHeight(line)
+            let group = Drawn(frame: CGRect(x: 0, y: top, width: body.frame.width, height: height))
+            group.setAccessibilityElement(true)
+            group.setAccessibilityRole(.group)
+            group.setAccessibilityLabel(line.spoken)
+            body.addSubview(group)
+            top += height + Self.barLineGap
+        }
+    }
+
+    /// The disclosure line: the triangle and "Cores" dim until hovered (the title also full strength while expanded),
+    /// the CPU glyph in its identity colour, and the summary runs right-aligned.
+    private static func drawDisclosure(_ strip: CoresStrip, _ s: Style, width: CGFloat, hovering: Bool) {
+        let titleStrong = hovering || strip.expanded
+        triangle(in: CGRect(x: triangleX, y: headerTop + (headerLine - triangleSize) / 2, width: triangleSize, height: triangleSize),
+                 expanded: strip.expanded, hovering ? s.fg : s.panelDim)
+        let glyphTop = headerTop + (headerLine - coresGlyphSize) / 2
+        Glance.glyph(.cpu, in: CGRect(x: coresGlyphX, y: glyphTop, width: coresGlyphSize, height: coresGlyphSize), s.identity(.cpu))
+        text(strip.title, font(13, .semibold), titleStrong ? s.fg : s.panelDim, x: coresTitleX, top: headerTop, line: headerLine)
+        var right = width - stripInset
+        for run in strip.summary.reversed() {
+            let (runFont, color) = style(run, s, size: 12, weight: .medium)
+            right -= text(run.text, runFont, color, x: right, top: headerTop, line: headerLine, right: true)
+        }
+    }
+
+    /// The disclosure triangle in its box: pointing right while collapsed, down while expanded.
+    private static func triangle(in box: CGRect, expanded: Bool, _ color: NSColor) {
+        let collapsedPoints = [CGPoint(x: 2, y: 0.5), CGPoint(x: 6.5, y: 4), CGPoint(x: 2, y: 7.5)]
+        let expandedPoints = [CGPoint(x: 0.5, y: 2), CGPoint(x: 7.5, y: 2), CGPoint(x: 4, y: 6.5)]
+        let corners = (expanded ? expandedPoints : collapsedPoints).map { point in
+            CGPoint(x: box.minX + point.x / triangleGrid * box.width, y: box.minY + point.y / triangleGrid * box.height)
+        }
+        let path = NSBezierPath()
+        path.move(to: corners[0])
+        corners.dropFirst().forEach { corner in path.line(to: corner) }
+        path.close()
+        color.setFill()
+        path.fill()
+    }
+
+    /// The expanded body: per line the type's label (11 pt dim), its bars and the average, or the dim message.
+    private static func drawCoresBody(_ strip: CoresStrip, _ s: Style, width: CGFloat) {
+        if let message = strip.message {
+            text(message, font(12), s.panelDim, x: stripInset, top: 0, line: messageHeight)
+            return
+        }
+        let pitch = barPitch(strip.lines)
+        var top: CGFloat = 0
+        for line in strip.lines {
+            let height = lineHeight(line)
+            text(line.label, font(11), s.panelDim, x: stripInset, top: top, line: height, width: coreLabelWidth)
+            drawBars(line.loads, s, pitch: pitch, top: top)
+            let (averageFont, averageColor) = style(line.average, s, size: 12, weight: .medium)
+            text(line.average.text, averageFont, averageColor, x: width - stripInset, top: top, line: height, right: true)
+            top += height + barLineGap
+        }
+    }
+
+    /// One pitch for every line, so the bars of all types line up.
+    private static func barPitch(_ lines: [CoresStrip.Line]) -> CGFloat {
+        let widest = lines.map { line in barsPerLine(line.loads.count) }.max() ?? 1
+        return min(maxPitch, barsWidth / CGFloat(max(1, widest)))
+    }
+
+    /// Vertical bars on the track, filled from the bottom in the CPU identity colour on a fixed 0–100 % scale; a core
+    /// with no load yet shows only its track.
+    private static func drawBars(_ loads: [Int?], _ s: Style, pitch: CGFloat, top: CGFloat) {
+        let barWidth = max(minBarWidth, pitch - barGap)
+        let radius = min(2, barWidth / 2)
+        let perLine = max(1, barsPerLine(loads.count))
+        for (index, load) in loads.enumerated() {
+            let column = CGFloat(index % perLine), row = CGFloat(index / perLine)
+            let bar = CGRect(x: barsX + column * pitch, y: top + row * (barHeight + barLineGap), width: barWidth, height: barHeight)
+            let shape = NSBezierPath(roundedRect: bar, xRadius: radius, yRadius: radius)
+            s.panelTrack.setFill()
+            shape.fill()
+            guard let load else { continue }
+            let filled = bar.height * CGFloat(max(0, min(100, load))) / 100
+            NSGraphicsContext.saveGraphicsState()
+            shape.addClip()
+            s.identity(.cpu).setFill()
+            CGRect(x: bar.minX, y: bar.maxY - filled, width: bar.width, height: filled).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
     }
 
     // MARK: Drawing

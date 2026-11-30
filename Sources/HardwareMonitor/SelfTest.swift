@@ -20,7 +20,7 @@ enum SelfTest {
             ("levels", levels), ("missing values", missingValues), ("history", history), ("shown items", shownItems), ("columns", columns),
             ("accessibility", accessibility), ("updater", updateVersions),
             ("process parsing", processParsing), ("process naming", processNaming), ("ranking", ranking),
-            ("clocks", clocks), ("power track", powerTrack), ("short screen", shortScreen), ("panel strings", panelStrings),
+            ("clocks", clocks), ("cores", cores), ("cores strip", coresStrip), ("power track", powerTrack), ("short screen", shortScreen), ("panel strings", panelStrings),
             ("panel labels", panelLabels),
         ]
         for (name, group) in groups {
@@ -547,10 +547,114 @@ enum SelfTest {
         check("no system reading", Metrics.track(s) == nil)
     }
 
+    /// Heights as the panel draws them: 679 with 8 rows, 619 with 5, 477 without the lists; the strip adds 34
+    /// collapsed and 104 expanded.
+    private static func layoutHeight(_ layout: PanelLayout) -> CGFloat {
+        let lists: [Int: CGFloat] = [8: 202, 5: 142, 0: 0]
+        let strip: [CoresDisplay: CGFloat] = [.expanded: 104, .collapsed: 34, .hidden: 0]
+        return 477 + (lists[layout.rows] ?? 0) + (strip[layout.cores] ?? 0)
+    }
+
+    private static func fitted(expanded: Bool, space: CGFloat) -> PanelLayout {
+        Metrics.panelLayout(expanded: expanded, space: space, height: layoutHeight)
+    }
+
     private static func shortScreen() {
-        check("8 rows fit", Metrics.processRows(height8: 679, height5: 619, space: 679) == 8)
-        check("5 rows", Metrics.processRows(height8: 679, height5: 619, space: 678) == 5 && Metrics.processRows(height8: 679, height5: 619, space: 619) == 5)
-        check("left out", Metrics.processRows(height8: 679, height5: 619, space: 618) == 0)
+        check("expanded, 8 rows fit", fitted(expanded: true, space: 783) == PanelLayout(rows: 8, cores: .expanded))
+        check("expanded: 5 rows first", fitted(expanded: true, space: 782) == PanelLayout(rows: 5, cores: .expanded)
+              && fitted(expanded: true, space: 723) == PanelLayout(rows: 5, cores: .expanded))
+        check("expanded: then collapsed for this open", fitted(expanded: true, space: 722) == PanelLayout(rows: 5, cores: .collapsed)
+              && fitted(expanded: true, space: 653) == PanelLayout(rows: 5, cores: .collapsed))
+        check("then the lists left out", fitted(expanded: true, space: 652) == PanelLayout(rows: 0, cores: .collapsed)
+              && fitted(expanded: true, space: 511) == PanelLayout(rows: 0, cores: .collapsed))
+        check("then the strip left out", fitted(expanded: true, space: 510) == PanelLayout(rows: 0, cores: .hidden)
+              && fitted(expanded: true, space: 100) == PanelLayout(rows: 0, cores: .hidden))
+        check("collapsed, 8 rows fit", fitted(expanded: false, space: 713) == PanelLayout(rows: 8, cores: .collapsed))
+        check("collapsed: 5 rows", fitted(expanded: false, space: 712) == PanelLayout(rows: 5, cores: .collapsed))
+        check("collapsed: left out", fitted(expanded: false, space: 652) == PanelLayout(rows: 0, cores: .collapsed))
+    }
+
+    // MARK: Cores (the panel's per-core strip)
+
+    /// Device-tree entries with logical ids 0, 1, … and the cluster letters in `letters` ("MMPP").
+    static func coreEntries(_ letters: String) -> [CoreEntry] {
+        letters.enumerated().map { index, letter in CoreEntry(logicalID: index, clusterType: [letter.asciiValue ?? 0, 0]) }
+    }
+
+    private static func cores() {
+        check("cluster letters", Metrics.coreType(cluster: "E", hasSuper: false) == .efficiency
+              && Metrics.coreType(cluster: "M", hasSuper: true) == .performance
+              && Metrics.coreType(cluster: "P", hasSuper: true) == .superCore && Metrics.coreType(cluster: "P", hasSuper: false) == .performance
+              && Metrics.coreType(cluster: "E", hasSuper: true) == nil && Metrics.coreType(cluster: "X", hasSuper: false) == nil)
+        check("letter from bytes", Metrics.clusterLetter([77, 0]) == "M" && Metrics.clusterLetter([]) == nil && Metrics.clusterLetter(nil) == nil)
+        let m5 = Metrics.coreTypes(coreEntries("MMMMMMMMMMMMPPPPPP"))
+        check("M5 Pro: 12 Performance, then 6 Super", m5 == Array(repeating: .performance, count: 12) + Array(repeating: .superCore, count: 6))
+        check("M1: 4 Efficiency, 4 Performance", Metrics.coreTypes(coreEntries("EEEEPPPP"))
+              == Array(repeating: .efficiency, count: 4) + Array(repeating: .performance, count: 4))
+        var shuffled = coreEntries("EP")
+        shuffled.reverse()
+        check("indexed by logical id, not order", Metrics.coreTypes(shuffled) == [.efficiency, .performance])
+        check("Efficiency on a chip with Super cores: unknown", Metrics.coreTypes(coreEntries("EMP")) == nil)
+        var missing = coreEntries("EP")
+        missing[1].clusterType = nil
+        check("a missing type: unknown", Metrics.coreTypes(missing) == nil)
+        var duplicate = coreEntries("EP")
+        duplicate[1].logicalID = 0
+        check("a duplicate id: unknown", Metrics.coreTypes(duplicate) == nil)
+        var outOfRange = coreEntries("EP")
+        outOfRange[1].logicalID = 5
+        check("an id out of range: unknown", Metrics.coreTypes(outOfRange) == nil && Metrics.coreTypes([]) == nil)
+
+        let earlier: [[UInt32]] = [[100, 0, 100, 0], [0, 0, 0, 0], [5, 5, 5, 5]]
+        let later: [[UInt32]] = [[130, 10, 160, 0], [0, 0, 0, 0], [5, 5, 5, 5]]
+        check("per-core loads", Metrics.coreLoads(from: earlier, to: later) == [40, nil, nil])
+        check("core count changed", Metrics.coreLoads(from: earlier, to: Array(later.prefix(2))) == nil)
+        check("counter wrap", Metrics.coreLoads(from: [[UInt32.max, 0, 0, 0]], to: [[9, 0, 10, 0]]) == [50])
+
+        let loads: [Int?] = [10, 20, 30, 40, 50, 60]
+        check("grouped in the clock rows' order", Metrics.coreGroups(loads, types: [.performance, .performance, .superCore, .superCore,
+                                                                                   .performance, .performance])
+              == [CoreGroup(label: "Super", loads: [30, 40]), CoreGroup(label: "Performance", loads: [10, 20, 50, 60])])
+        check("Efficiency first", Metrics.coreGroups([1, 2], types: [.performance, .efficiency]).map(\.label) == ["Efficiency", "Performance"])
+        check("a type without cores is left out", Metrics.coreGroups([1, 2], types: [.performance, .performance])
+              == [CoreGroup(label: "Performance", loads: [1, 2])])
+        check("unknown types: All cores", Metrics.coreGroups(loads, types: nil) == [CoreGroup(label: "All cores", loads: loads)])
+        check("types not matching the cores read: All cores", Metrics.coreGroups([1, 2, 3], types: [.performance])
+              == [CoreGroup(label: "All cores", loads: [1, 2, 3])])
+        check("average", Metrics.averageLoad([10, 21, nil]) == 16 && Metrics.averageLoad([nil, nil]) == nil && Metrics.averageLoad([]) == nil)
+    }
+
+    private static func coresStrip() {
+        let groups = [CoreGroup(label: "Super", loads: [60, 44]), CoreGroup(label: "Performance", loads: [9, 31, nil])]
+        let collapsed = Metrics.coresStrip(.groups(groups), display: .collapsed)
+        check("collapsed: averages in the header", collapsed?.summary == [
+            Run(text: "Super ", dim: true), Run(text: "52%"), Run(text: " · ", dim: true), Run(text: "Performance ", dim: true), Run(text: "20%"),
+        ] && collapsed?.lines == [] && collapsed?.title == "Cores")
+        check("collapsed: label, value, hint", collapsed?.label == "CPU cores, Super 52 percent, Performance 20 percent"
+              && collapsed?.value == "Collapsed" && collapsed?.hint == "Shows each core's load.")
+        let expanded = Metrics.coresStrip(.groups(groups), display: .expanded)
+        check("expanded: the core count", expanded?.summary == [Run(text: "5 cores", dim: true)] && expanded?.value == "Expanded"
+              && expanded?.hint == "Hides each core's load.")
+        check("expanded: one line per type", expanded?.lines == [
+            .init(label: "Super", loads: [60, 44], average: Run(text: "52%"),
+                  spoken: "Super, 2 cores, average 52 percent. Core 1, 60 percent. Core 2, 44 percent."),
+            .init(label: "Performance", loads: [9, 31, nil], average: Run(text: "20%"),
+                  spoken: "Performance, 3 cores, average 20 percent. Core 1, 9 percent. Core 2, 31 percent."),
+        ])
+        let blank = [CoreGroup(label: "Super", loads: [nil, nil])]
+        check("measuring", Metrics.coresStrip(.groups(blank), display: .collapsed)?.summary == [Run(text: "Measuring…", dim: true)]
+              && Metrics.coresStrip(.groups(blank), display: .collapsed)?.label == "CPU cores, measuring")
+        check("measuring, expanded: empty bars and a dim dash", Metrics.coresStrip(.groups(blank), display: .expanded)?.lines.first?.average
+              == Run(text: "—", dim: true))
+        check("unavailable, collapsed", Metrics.coresStrip(.unavailable, display: .collapsed)
+              == CoresStrip(title: "Cores", expanded: false, summary: [Run(text: "Unavailable", dim: true)], lines: [], message: nil,
+                            label: "CPU cores, unavailable"))
+        check("unavailable, expanded", Metrics.coresStrip(.unavailable, display: .expanded)
+              == CoresStrip(title: "Cores", expanded: true, summary: [], lines: [], message: "Unavailable", label: "CPU cores, unavailable"))
+        check("left out", Metrics.coresStrip(.groups(groups), display: .hidden) == nil)
+        let partial = [CoreGroup(label: "Super", loads: [nil]), CoreGroup(label: "Performance", loads: [12])]
+        check("one type not known yet", Metrics.coresStrip(.groups(partial), display: .collapsed)?.label
+              == "CPU cores, Super unavailable, Performance 12 percent")
     }
 
     private static func panelStrings() {
@@ -621,8 +725,11 @@ enum SelfTest {
         check("5 of 8", Metrics.processList(.measuring, memory: true, slots: 5).note == "5 of 8")
         check("Measuring…", Metrics.processList(.measuring, memory: true, slots: 8).message == "Measuring…")
         check("Unavailable", Metrics.processList(.unavailable, memory: false, slots: 8).message == "Unavailable")
-        let panel = Metrics.panel(normal, PanelExtras(rows: 0), now: Date())
+        let panel = Metrics.panel(normal, PanelExtras(layout: PanelLayout(rows: 0, cores: .collapsed)), now: Date())
         check("panel: five tiles, lists left out", panel.tiles.map(\.title) == ["CPU", "GPU", "Memory", "Disk", "Power"] && panel.lists == nil)
+        check("panel: the strip collapsed", panel.cores?.expanded == false)
+        check("panel: the strip left out",
+              Metrics.panel(normal, PanelExtras(layout: PanelLayout(rows: 0, cores: .hidden)), now: Date()).cores == nil)
     }
 
     private static func panelLabels() {

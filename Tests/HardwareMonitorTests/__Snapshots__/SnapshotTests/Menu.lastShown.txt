@@ -7,6 +7,8 @@
   Power
 ✓ Disk (disabled)
 ---
+  Show CPU Cores
+---
   Launch at Login
 ✓ Automatic Updates
   Check for Updates…

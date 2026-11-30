@@ -92,6 +92,12 @@ final class StubSystem: System {
     var channels: [IOReportChannel] = []
     var subscriptions = 0, samples = 0
     var deltas: [(Int, Int)] = []
+    /// Panel only: the device tree's CPU entries, and each core's ticks (user, system, idle, nice), advanced by
+    /// `coreStep` before every read (nil: the read fails).
+    var coreEntries: [CoreEntry] = []
+    var perCoreTicks: [[UInt32]]? = []
+    var coreStep: [[UInt32]] = []
+    var coreReads = 0, coreEntryReads = 0
 
     /// A `flt ` key (little-endian float).
     func setFloat(_ key: String, _ value: Double) {
@@ -171,6 +177,17 @@ final class StubSystem: System {
         return registry["\(entry)/\(key)"]
     }
 
+    override func coreTicks() -> [[UInt32]]? {
+        coreReads += 1
+        perCoreTicks = perCoreTicks.map { ticks in zip(ticks, coreStep).map { core, step in zip(core, step).map { tick, increment in tick &+ increment } } }
+        return perCoreTicks
+    }
+
+    override func cpuCores() -> [CoreEntry] {
+        coreEntryReads += 1
+        return coreEntries
+    }
+
     override func ioReportChannelCount() -> Int { ioReport ? channels.count : 0 }
 
     override func ioReportSubscribe() -> (handle: AnyObject, channels: [String])? {
@@ -227,6 +244,8 @@ struct Fixture {
     var adapter: Int?
     var free: Int64 = 412_000_000_000, total: Int64 = 926_000_000_000
     var cpuSpark = Spark(base: 38, amp: 16, seed: 1), gpuSpark = Spark(base: 12, amp: 5, seed: 4)
+    /// Each core's load and the device tree's cluster letters, in logical CPU order.
+    var coreLoads = Fixture.coreLoadsM5, clusters = Fixture.m5Clusters
 
     /// On battery: CPU 38 %/61°, GPU 12 %/54°, memory 72 % normal (23.0 of 32 GB), 14 W, 412 of 926 GB.
     static let normal = Fixture()
@@ -256,6 +275,10 @@ struct Fixture {
     static let noBattery = Fixture(dcIn: 15, battery: nil, hasBattery: false)
 
     static let gib = 1_073_741_824.0
+    /// The M5 Pro's device tree: CPUs 0–11 are Performance (M), 12–17 Super (P).
+    static let m5Clusters = "MMMMMMMMMMMMPPPPPP"
+    /// Performance cores lightly loaded, the Super cores busier: averages Performance 15 %, Super 45 %.
+    static let coreLoadsM5: [UInt32] = [31, 24, 18, 12, 9, 6, 28, 20, 14, 10, 7, 4, 72, 58, 44, 37, 30, 26]
     static let m5CPU = "Tp00 Tp04 Tp08 Tp0C Tp0G Tp0K Tp0O Tp0R Tp0U Tp0X Tp0a Tp0d Tp0g Tp0j Tp0m Tp0p Tp0u Tp0y".split(separator: " ").map(String.init)
     static let m5GPU = ["Tg0U", "Tg0X", "Tg0d", "Tg0g", "Tg0j", "Tg1Y", "Tg1c"] // Tg1g is absent on the M5 Pro
 
@@ -270,7 +293,11 @@ struct Fixture {
         vm.purgeable_count = 1000
         vm.internal_page_count = natural_t(used - used / 5 - used / 10 + 1000)
         s.vm = vm
-        s.ints = ["hw.memsize": Int(memory), "kern.memorystatus_vm_pressure_level": pressure, "kern.memorystatus_level": 100 - fill]
+        s.ints = ["hw.memsize": Int(memory), "kern.memorystatus_vm_pressure_level": pressure, "kern.memorystatus_level": 100 - fill,
+                  "hw.ncpu": coreLoads.count]
+        s.coreEntries = SelfTest.coreEntries(clusters)
+        s.perCoreTicks = coreLoads.map { _ in [1000, 1000, 1000, 1000] }
+        s.coreStep = coreLoads.map { load in [load, 0, 100 - load, 0] }
         s.swap = UInt64(swapGiB * Self.gib)
         s.smcAvailable = smc
         s.smc = [:]
@@ -330,6 +357,11 @@ struct Fixture {
         0*     kernel_task      512K+
         5555   Finder           1.2G-
         """
+
+    /// The cores strip's data as a round after the baseline reads it.
+    func cores() -> CoreLoads {
+        .groups(Metrics.coreGroups(coreLoads.map { load in Int(load) }, types: Metrics.coreTypes(SelfTest.coreEntries(clusters))))
+    }
 
     /// The lists as the first refresh ranks them (no app names).
     static func procs(slots: Int = 8) -> (cpu: [ProcessRow], memory: [ProcessRow]) {

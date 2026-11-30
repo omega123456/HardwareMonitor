@@ -91,7 +91,7 @@ extension Desktop {
             #expect(sampler.snapshot.cpu == 38)
 
             h.system.valueFetches = []
-            sampler.panelOpened(rows: 0)
+            sampler.panelOpened(PanelLayout(rows: 0, cores: .collapsed))
             #expect(h.system.valueFetches.contains("PDTR") && sampler.snapshot.dcIn != nil)
             #expect(sampler.snapshot.memory != nil && sampler.snapshot.gpu != nil && sampler.snapshot.system != nil)
             sampler.panelClosed() // forgets what only the panel needed
@@ -277,7 +277,7 @@ extension Desktop {
             h.system.onSample = { [h] in h.now = h.now.addingTimeInterval(0.25) } // the sample's cost
             h.advance(Sampler.interval / 2) // half a tick in, so the tick and the rounds don't coincide
 
-            sampler.panelOpened(rows: 8)
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed))
             #expect(h.system.subscriptions == 1 && h.system.samples == 1) // the baseline, at once
             #expect(sampler.extras?.clocks.map(\.label) == ["Super", "Performance"] && sampler.extras?.clocks.allSatisfy { $0.measuring } == true)
             #expect(sampler.extras?.cpu == .blank && sampler.extras?.memory == .measuring)
@@ -302,11 +302,11 @@ extension Desktop {
 
             // Reopening: a new baseline (the dropped sample isn't reused), the lists measure again, the
             // subscription is kept.
-            sampler.panelOpened(rows: 8)
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed))
             #expect(sampler.extras?.cpu == .blank && sampler.extras?.memory == .measuring && sampler.extras?.clocks.allSatisfy { $0.measuring } == true)
             #expect(h.system.subscriptions == 1 && h.system.deltas.count == 1)
-            sampler.panelOpened(rows: 5) // already open: nothing
-            #expect(sampler.extras?.rows == 8)
+            sampler.panelOpened(PanelLayout(rows: 5, cores: .collapsed)) // already open: nothing
+            #expect(sampler.extras?.layout.rows == 8)
             await h.until { h.launches("ps").count == 3 }
             sampler.panelClosed()
             sampler.panelClosed()
@@ -316,7 +316,7 @@ extension Desktop {
         @Test func topCadenceAndClockWindows() async {
             let sampler = Sampler()
             sampler.start()
-            sampler.panelOpened(rows: 8)
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed))
             await h.until { sampler.extras?.cpu != .blank }
             #expect(h.launches("top").isEmpty && h.system.samples == 1)
             h.advance(1)
@@ -340,7 +340,7 @@ extension Desktop {
             Processes.commands = [.ps: h.script("ps", "exec sleep 30"), .top: h.script("top", "exec sleep 30")]
             let sampler = Sampler()
             sampler.start()
-            sampler.panelOpened(rows: 8)
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed))
             h.advance(1)
             await h.until { h.launches("ps").count == 1 && h.launches("top").count == 1 }
             let pids = h.launches("ps") + h.launches("top")
@@ -349,7 +349,7 @@ extension Desktop {
             await h.until { pids.allSatisfy { kill($0, 0) != 0 } }
             #expect(pids.allSatisfy { kill($0, 0) != 0 })
             #expect(h.log.contains("ps: terminated (panel closed)") && h.log.contains("top: terminated (panel closed)"))
-            sampler.panelOpened(rows: 8) // paused: never opens
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed)) // paused: never opens
             #expect(sampler.extras == nil && h.launches("ps").count == 1)
         }
 
@@ -358,7 +358,7 @@ extension Desktop {
             Processes.commands[.ps] = h.script("ps", "exit 1")
             let sampler = Sampler()
             sampler.start()
-            sampler.panelOpened(rows: 8)
+            sampler.panelOpened(PanelLayout(rows: 8, cores: .collapsed))
             await h.until { sampler.extras?.cpu == .unavailable }
             #expect(sampler.extras?.cpu == .unavailable)
             Processes.commands[.ps] = h.script("ps2", "cat <<'EOF'\n\(Fixture.psText)\nEOF")
@@ -372,11 +372,37 @@ extension Desktop {
         @Test func processesLeftOut() async {
             let sampler = Sampler()
             sampler.start()
-            sampler.panelOpened(rows: 0)
+            sampler.panelOpened(PanelLayout(rows: 0, cores: .collapsed))
             h.advance(3)
             await settle(0.3)
             #expect(h.launches("ps").isEmpty && h.launches("top").isEmpty)
-            #expect(h.system.samples == 4 && sampler.extras?.rows == 0)
+            #expect(h.system.samples == 4 && sampler.extras?.layout.rows == 0)
+            sampler.panelClosed()
+        }
+
+        /// Per-core loads only while the panel is open: the device tree is read on the first open only, each round reads
+        /// every core's ticks once (the first is the baseline), and nothing is read while the strip is left out or the
+        /// panel is closed.
+        @Test func coreLoadsWhileOpen() {
+            let sampler = Sampler()
+            sampler.start()
+            h.advance(3)
+            #expect(h.system.coreReads == 0 && h.system.coreEntryReads == 0)
+            sampler.panelOpened(PanelLayout(rows: 0, cores: .collapsed))
+            #expect(h.system.coreEntryReads == 1 && h.system.coreReads == 1 && sampler.extras?.coreLoads == sampler.coreShape)
+            h.advance(1)
+            #expect(h.system.coreReads == 2 && sampler.extras?.coreLoads == Fixture.normal.cores())
+            sampler.panelLayoutChanged(PanelLayout(rows: 0, cores: .hidden))
+            #expect(sampler.extras?.layout.cores == .hidden)
+            h.advance(2)
+            #expect(h.system.coreReads == 2)
+            sampler.panelClosed()
+            sampler.panelLayoutChanged(PanelLayout(rows: 8, cores: .expanded)) // closed: nothing
+            #expect(sampler.extras == nil)
+            h.advance(5)
+            #expect(h.system.coreReads == 2)
+            sampler.panelOpened(PanelLayout(rows: 0, cores: .expanded)) // a new baseline; the device tree isn't read again
+            #expect(h.system.coreEntryReads == 1 && h.system.coreReads == 3 && sampler.extras?.coreLoads == sampler.coreShape)
             sampler.panelClosed()
         }
 
@@ -385,7 +411,7 @@ extension Desktop {
             h.system.ioReport = false
             let app = h.launch()
             #expect(h.log.contains("launch: chip M5 Pro, SMC available, IOReport unavailable, CPU keys 18, GPU keys 7"))
-            app.sampler.panelOpened(rows: 0)
+            app.sampler.panelOpened(PanelLayout(rows: 0, cores: .collapsed))
             #expect(app.sampler.extras?.clocks == [ClockRow(label: "Super", mhz: nil), ClockRow(label: "Performance", mhz: nil)])
             app.sampler.panelClosed()
         }

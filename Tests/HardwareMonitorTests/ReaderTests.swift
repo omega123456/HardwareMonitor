@@ -298,6 +298,35 @@ extension Desktop {
             #expect(h.log.contains("IOReport: unavailable"))
         }
 
+        /// Per-core loads: the first read is the baseline, then the M5 Pro's Super and Performance groups; a failed read
+        /// keeps the last groups until 3 fail in a row; a close starts a new baseline.
+        @Test func coreLoads() {
+            let cores = Cores()
+            #expect(cores.measuring == .groups([CoreGroup(label: "Super", loads: Array(repeating: nil, count: 6)),
+                                                CoreGroup(label: "Performance", loads: Array(repeating: nil, count: 12))]))
+            #expect(cores.sample() == cores.measuring)
+            #expect(cores.sample() == Fixture.normal.cores())
+            let ticks = h.system.perCoreTicks
+            h.system.perCoreTicks = nil
+            #expect(cores.sample() == Fixture.normal.cores() && cores.sample() == Fixture.normal.cores())
+            #expect(cores.sample() == .unavailable)
+            h.system.perCoreTicks = ticks
+            #expect(cores.sample() == Fixture.normal.cores())
+            cores.reset()
+            #expect(cores.sample() == cores.measuring)
+            #expect(h.system.coreEntryReads == 1 && h.log.contains("cores: 18 CPUs, 18 in the device tree, grouped by type"))
+        }
+
+        /// Without a usable device tree the strip shows one "All cores" row, sized from `hw.ncpu`.
+        @Test func coreLoadsUngrouped() {
+            h.system.coreEntries = []
+            let cores = Cores()
+            #expect(cores.measuring == .groups([CoreGroup(label: "All cores", loads: Array(repeating: nil, count: 18))]))
+            _ = cores.sample()
+            #expect(cores.sample() == .groups([CoreGroup(label: "All cores", loads: Fixture.coreLoadsM5.map { load in Int(load) })]))
+            #expect(h.log.contains("cores: 18 CPUs, 0 in the device tree, one group"))
+        }
+
         /// The DVFS bytes as `pmgr` stores them: kHz on M4+, Hz on M1–M3, 8-byte entries.
         @Test func dvfsBytes() {
             let real: [UInt8] = [0x00, 0x82, 0x14, 0x00, 0xfd, 0x02, 0x00, 0x00, 0xe0, 0x15, 0x19, 0x00, 0x1b, 0x03, 0x00, 0x00]
